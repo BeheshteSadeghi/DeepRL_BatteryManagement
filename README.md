@@ -1,6 +1,28 @@
-# Reinforcement Learning for Battery Dispatch
+# Battery Dispatch with Reinforcement Learning
 
-A Gymnasium simulation comparing Soft Actor-Critic (SAC) and a rule-based controller for battery storage and EV charging. Each 24-hour episode runs in 15-minute intervals.
+Compares SAC and rule-based dispatch in a battery and EV-charging simulation.
+
+[Run the project](#quick-start) · [Verification](#verification) · [Files](#repository-map)
+
+| | |
+| --- | --- |
+| Stack | Gymnasium · Stable Baselines3 · Python |
+| Entry point | [`BESS_EV_Env.py`](BESS_EV_Env.py) |
+| Focus | reinforcement-learning · battery-storage · gymnasium · energy-system · stable-baselines3 |
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Market and load interval"]
+    B["policy"]
+    C["feasible dispatch"]
+    D["cost ledger"]
+    E["matched-seed comparison"]
+    A --> B --> C --> D --> E
+```
+
+## Quick start
 
 ```sh
 python -m pip install -r requirements.txt
@@ -17,3 +39,20 @@ The policies see battery state of charge, the time of day, power prices, and a s
 The bundled [synthetic time series](mock_timeseries_data.csv) has market prices, underlying demand, and solar generation. To exercise the baseline with charging demand, supply a CSV with an additional `EV_Required_Power` column in kW and optionally `Connected_EVs`. The bundled series does not support conclusions about EV charging performance. The [original comparison chart](real_drl_vs_rbc_comparison.png) documents an earlier run and is separate from the corrected benchmark.
 
 [Project case study](https://medium.com/@itsmesut/from-forecasting-to-learning-based-control-how-deep-reinforcement-learning-is-transforming-battery-7fac1ea26417)
+
+## Verification
+
+The rule-based benchmark and a short CPU training smoke run completed on the bundled series. Both policies were evaluated with matching seeds.
+
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| [`BESS_EV_Env.py`](BESS_EV_Env.py) | Simulation |
+| [`benchmark_rbc.py`](benchmark_rbc.py) | Rule-based control |
+| [`train_agents.py`](train_agents.py) | SAC training |
+| [`generate_real_comparison_plot.py`](generate_real_comparison_plot.py) | Comparison report |
+
+## Scope
+
+The bundled series excludes measured EV demand. The reference plot is an earlier run and does not establish gains for the corrected comparison.
