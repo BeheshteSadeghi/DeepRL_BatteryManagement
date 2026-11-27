@@ -9,13 +9,13 @@ from BESS_EV_Env import BESS_EV_Env
 # ==============================================================================
 # 1. تنظیم مسیرها (دقیقاً مطابق ساختار شما)
 # ==============================================================================
-MODEL_PATH = pathlib.Path("models") / "sac_bess_ev" / "best_model.zip"
+MODEL_PATH = pathlib.Path("models") / "sac_bess_ev" / "sac_final.zip"
 VECNORM_PATH = pathlib.Path("models") / "sac_bess_ev" / "vec_normalize.pkl"
 DATA_PATH = "mock_timeseries_data.csv"
 
 def run_diagnostic():
     # 2. آماده‌سازی محیط
-    raw_env = BESS_EV_Env(data_path=DATA_PATH)
+    raw_env = BESS_EV_Env()
     env = DummyVecEnv([lambda: raw_env])
     
     # بارگذاری نرمال‌ساز
@@ -58,7 +58,7 @@ def run_diagnostic():
         obs, reward, terminated, info = env.step(action)
         
         reward_history.append(reward[0])
-        ev_alloc_history.append(action[0][1]) # اختصاص داده شده به EV
+        ev_alloc_history.append(info[0]["ev_allocated_mw"]) # اختصاص داده شده به EV
         
         # مقدار واقعی مورد نیاز EV را از دیتافریم محیط می‌گیریم
         current_data = raw_env.episode_data.iloc[step]

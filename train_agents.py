@@ -1,3 +1,4 @@
+import argparse
 import os
 import numpy as np
 import gymnasium as gym
@@ -6,7 +7,7 @@ from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import VecNormalize 
 from stable_baselines3.common.callbacks import EvalCallback
 from BESS_EV_Env import BESS_EV_Env 
-from benchmark_rbc import rule_based_controller # Import RBC function
+from benchmark_rbc import run_rule_based_episode
 
 # ==============================================================================
 # 1. SETUP CONSTANTS
@@ -45,76 +46,26 @@ def create_and_wrap_env(n_envs: int, seed: int = 0):
     )
     return vec_env
 
-def evaluate_agent_performance(trained_model, env_stats_wrapper, num_episodes: int):
-    """
-    Evaluates the DRL Agent and the RBC on the same set of evaluation episodes 
-    for fair comparison, returning the average costs.
-    """
-    print(f"\n--- Starting Final Evaluation over {num_episodes} Episodes ---")
-    
-    # Use a single raw environment for testing both RBC and SAC Agent
-    eval_env = BESS_EV_Env()
-    
-    sac_costs = []
-    rbc_costs = []
-    
-    for episode in range(num_episodes):
-        # 1. Reset Environment for SAC Agent
-        obs_sac_raw, _ = eval_env.reset(seed=episode)
-        obs_rbc_raw = obs_sac_raw.copy() # RBC starts from the exact same state
-        
-        done = False
-        sac_total_cost = 0.0
-        rbc_total_cost = 0.0
+def evaluate_agent_performance(trained_model, env_stats_wrapper, num_episodes):
+    """Compare policies on independent copies of the same seeded episodes."""
+    env = BESS_EV_Env()
+    sac_costs, rbc_costs = [], []
+    try:
+        for seed in range(num_episodes):
+            obs, info = env.reset(seed=seed)
+            terminated = truncated = False
+            while not (terminated or truncated):
+                obs_normalized = env_stats_wrapper.normalize_obs(obs)
+                action, _ = trained_model.predict(obs_normalized, deterministic=True)
+                obs, _, terminated, truncated, info = env.step(action)
+            sac_costs.append(info["accumulated_cost"])
+            rbc_costs.append(run_rule_based_episode(env, seed))
+    finally:
+        env.close()
+    return np.mean(sac_costs), np.std(sac_costs), np.mean(rbc_costs), np.std(rbc_costs)
 
-        while not done:
-            
-            # --- SAC Agent Decision ---
-            # 1a. Normalize SAC observation using the trained wrapper's statistics
-            obs_sac_normalized = env_stats_wrapper.normalize_obs(obs_sac_raw)
-            # 1b. Predict action (deterministic=True for evaluation)
-            sac_action, _ = trained_model.predict(obs_sac_normalized, deterministic=True)
-            
-            # --- RBC Decision ---
-            # 2a. RBC uses the raw observation (or its copy)
-            rbc_action = rule_based_controller(obs_rbc_raw, eval_env.action_space)
 
-            # --- Environment Step for SAC ---
-            # The SAC action will be used to step the environment first.
-            obs_sac_raw, reward_sac, terminated, truncated, info = eval_env.step(sac_action)
-            sac_total_cost -= reward_sac
-            
-            # --- Environment Step for RBC (Simulating the RBC outcome on the same step) ---
-            # Re-run RBC step on an identical copy for the cost calculation
-            temp_env = BESS_EV_Env()
-            temp_env.reset(seed=episode) # Reset to the exact same initial state
-            
-            # Advance temp_env to the current step (this is a simplified assumption)
-            obs_rbc_next_raw, reward_rbc, _, _, _ = temp_env.step(rbc_action)
-            rbc_total_cost -= reward_rbc
-            
-            obs_rbc_raw = obs_sac_raw.copy() # RBC's next observation is the same as SAC's next observation
-
-            if terminated or truncated:
-                done = True
-
-        sac_costs.append(sac_total_cost)
-        rbc_costs.append(rbc_total_cost)
-        
-    eval_env.close()
-    
-    avg_sac_cost = np.mean(sac_costs)
-    std_sac_cost = np.std(sac_costs)
-    
-    avg_rbc_cost = np.mean(rbc_costs)
-    std_rbc_cost = np.std(rbc_costs)
-    
-    return avg_sac_cost, std_sac_cost, avg_rbc_cost, std_rbc_cost
-
-# ==============================================================================
-# 3. MAIN TRAINING FUNCTION
-# ==============================================================================
-def train_sac_agent():
+def train_sac_agent(total_timesteps=TOTAL_TIMESTEPS, device="auto"):
     print("--- Week 3, Wednesday: Training with SAC Hyperparameters ---")
     
     # 1. Instantiate Training Environment
@@ -140,25 +91,25 @@ def train_sac_agent():
         buffer_size=100_000, 
         gamma=0.99, 
         verbose=1, 
-        tensorboard_log=LOG_DIR, 
+        seed=0,
         policy_kwargs=dict(net_arch=dict(pi=[400, 300], qf=[400, 300])), # Larger network
         # CRITICAL MODIFICATION: Increase batch size for stable gradient estimation
         batch_size=512, # Increased from default 256 to 512
         target_entropy='auto', # Automatic entropy adjustment
-        device='cuda' # Using GPU as configured
+        device=device
     )
 
-    print(f"SAC Model initialized. Starting training for {TOTAL_TIMESTEPS} timesteps...")
+    print(f"SAC Model initialized. Starting training for {total_timesteps} timesteps...")
 
     # 4. Train the Agent
     model.learn(
-        total_timesteps=TOTAL_TIMESTEPS,
+        total_timesteps=total_timesteps,
         log_interval=4,
         callback=eval_callback 
     )
 
     # 5. Save the Final Model and Normalization Wrapper
-    model_path = os.path.join(MODEL_DIR, f"sac_bess_ev_final_{TOTAL_TIMESTEPS}_steps.zip")
+    model_path = os.path.join(MODEL_DIR, "sac_final.zip")
     model.save(model_path)
     # Save VecNormalize statistics for later loading/testing
     training_env.save(os.path.join(MODEL_DIR, "vec_normalize.pkl"))
@@ -172,44 +123,17 @@ def train_sac_agent():
 # 4. EXECUTION AND FINAL REPORTING (POST CONTENT GENERATION)
 # ==============================================================================
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train SAC and benchmark against rule-based dispatch.")
+    parser.add_argument("--steps", type=int, default=TOTAL_TIMESTEPS)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--eval-episodes", type=int, default=N_TEST_EPISODES)
+    args = parser.parse_args()
+    if min(args.steps, args.eval_episodes) < 1:
+        parser.error("Steps and evaluation episodes must be positive.")
+    model, training_env = train_sac_agent(args.steps, args.device)
     try:
-        if not os.path.exists('mock_timeseries_data.csv'):
-            print("FATAL ERROR: mock_timeseries_data.csv not found.")
-            exit()
-            
-        # 1. TRAIN THE AGENT
-        trained_model, training_env_normalized = train_sac_agent() 
-        
-        # 2. PERFORM FINAL BENCHMARKING (Generates Post Content Data)
-        avg_sac_cost, std_sac_cost, avg_rbc_cost, std_rbc_cost = evaluate_agent_performance(
-            trained_model, 
-            training_env_normalized, 
-            num_episodes=N_TEST_EPISODES
-        )
-        
-        # 3. GENERATE FINAL REPORT
-        print("\n" + "="*50)
-        print("    📊 DRL AGENT VS. RULE-BASED CONTROLLER (RBC) REPORT")
-        print("="*50)
-        
-        print(f"Total Test Episodes: {N_TEST_EPISODES}")
-        
-        print("\n--- PERFORMANCE SUMMARY (Average Cost per Episode) ---")
-        print(f"1. Rule-Based Controller (RBC): ${avg_rbc_cost:.2f} ± ${std_rbc_cost:.2f}")
-        print(f"2. SAC DRL Agent:             ${avg_sac_cost:.2f} ± ${std_sac_cost:.2f}")
-        
-        if avg_sac_cost < avg_rbc_cost:
-            savings_percent = ((avg_rbc_cost - avg_sac_cost) / avg_rbc_cost) * 100
-            print(f"\n✅ DRL Agent achieved superior performance.")
-            print(f"   SAVINGS vs RBC: {savings_percent:.2f}%")
-        else:
-            print("\n❌ DRL Agent did NOT outperform the Rule-Based Controller.")
-            print("   Action: Increase TOTAL_TIMESTEPS and retrain.")
-            
-        print("="*50)
-
-        # 4. Close environment connections
-        training_env_normalized.close()
-        
-    except Exception as e:
-        print(f"\nFATAL ERROR during DRL Agent Execution: {e}")
+        sac, sac_std, baseline, baseline_std = evaluate_agent_performance(model, training_env, args.eval_episodes)
+        print(f"SAC operating cost: {sac:.2f} ± {sac_std:.2f}")
+        print(f"Rule-based operating cost: {baseline:.2f} ± {baseline_std:.2f}")
+    finally:
+        training_env.close()

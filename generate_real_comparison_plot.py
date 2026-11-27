@@ -7,10 +7,10 @@ from stable_baselines3.common.vec_env import VecNormalize
 from stable_baselines3.common.env_util import make_vec_env
 
 from BESS_EV_Env import BESS_EV_Env
-from benchmark_rbc import rule_based_controller
+from benchmark_rbc import run_rule_based_episode
 
 
-MODEL_PATH = pathlib.Path("models") / "sac_bess_ev" / "best_model.zip"
+MODEL_PATH = pathlib.Path("models") / "sac_bess_ev" / "sac_final.zip"
 VECNORM_PATH = pathlib.Path("models") / "sac_bess_ev" / "vec_normalize.pkl"
 OUTPUT_PATH = pathlib.Path("artifacts") / "real_drl_vs_rbc_comparison.png"
 N_EPISODES = 12 # Number of evaluation episodes/timepoints on the plot
@@ -32,7 +32,8 @@ def load_sac_with_stats():
     return model, eval_vec_env
 
 
-def run_episode_sac(model, vec_env):
+def run_episode_sac(model, vec_env, seed):
+    vec_env.seed(seed)
     obs = vec_env.reset()[0]
     done = False
     total_cost = 0.0
@@ -42,27 +43,19 @@ def run_episode_sac(model, vec_env):
         action = np.asarray(action)
         if action.ndim == 1:
             action = action[None, :]
-        obs, reward, done_flags, _ = vec_env.step(action)
-        total_cost -= reward
+        obs, _, done_flags, info = vec_env.step(action)
+        total_cost = info[0]["accumulated_cost"]
         steps += 1
         done = bool(done_flags[0])
-    return total_cost.item(), steps
+    return total_cost, steps
 
 
 def run_episode_rbc(seed):
     env = BESS_EV_Env()
-    obs, _ = env.reset(seed=seed)
-    done = False
-    total_cost = 0.0
-    steps = 0
-    while not done:
-        action = rule_based_controller(obs, env.action_space)
-        obs, reward, terminated, truncated, _ = env.step(action)
-        total_cost -= reward
-        steps += 1
-        done = terminated or truncated
-    env.close()
-    return total_cost, steps
+    try:
+        return run_rule_based_episode(env, seed), env.max_steps_per_episode
+    finally:
+        env.close()
 
 
 def evaluate_agents(n_episodes: int):
@@ -73,7 +66,7 @@ def evaluate_agents(n_episodes: int):
     steps_per_ep = []
 
     for ep in range(n_episodes):
-        sac_cost, sac_steps = run_episode_sac(model, vec_env)
+        sac_cost, sac_steps = run_episode_sac(model, vec_env, seed=ep)
         rbc_cost, rbc_steps = run_episode_rbc(seed=ep)
         sac_costs.append(sac_cost)
         rbc_costs.append(rbc_cost)

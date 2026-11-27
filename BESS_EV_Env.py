@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import gymnasium as gym
@@ -44,7 +46,7 @@ DOD_EXPONENT_B = 1.5
 # ==============================================================================
 
 class BESS_EV_Env(gym.Env):
-    def __init__(self, data_path='mock_timeseries_data.csv'):
+    def __init__(self, data_path=None):
         super().__init__()
         
         self.BESS_E_NOM_MWH = BESS_E_NOM_MWH
@@ -53,12 +55,16 @@ class BESS_EV_Env(gym.Env):
         self.DOD_EXPONENT_B = DOD_EXPONENT_B
         self.DT_HOURS = DT_HOURS
 
+        data_path = data_path or Path(__file__).with_name('mock_timeseries_data.csv')
         try:
             self.full_data = pd.read_csv(data_path, index_col=0, parse_dates=True)
         except FileNotFoundError:
             print(f"Error: Data file not found at {data_path}.")
             raise
             
+        self.full_data = self.full_data.sort_index()
+        if not {'Price', 'Load_Demand'} <= set(self.full_data):
+            raise ValueError('The input needs Price and Load_Demand columns.')
         self.episode_data = None 
         self.current_step = 0
         self.max_steps_per_episode = 96 
@@ -84,7 +90,10 @@ class BESS_EV_Env(gym.Env):
         self.accumulated_cost = 0.0
         
     def _get_info(self):
-        return {"accumulated_cost": self.accumulated_cost}
+        required = 0.0
+        if self.current_step < self.max_steps_per_episode:
+            required = self._calculate_ev_required(self.episode_data.iloc[self.current_step])
+        return {"accumulated_cost": self.accumulated_cost, "ev_required_mw": required, **self.last_dispatch}
 
     def _calculate_ev_required(self, current_data):
         if 'EV_Required_Power' in current_data:
@@ -92,10 +101,8 @@ class BESS_EV_Env(gym.Env):
         return 0.0
 
     def _get_observation(self):
-        if self.current_step >= self.max_steps_per_episode:
-            return np.zeros(self.observation_space.shape, dtype=np.float32)
-
-        current_data = self.episode_data.iloc[self.current_step]
+        observation_step = min(self.current_step, self.max_steps_per_episode - 1)
+        current_data = self.episode_data.iloc[observation_step]
         hour = current_data.name.hour + current_data.name.minute / 60
         time_sin = np.sin(2 * np.pi * hour / 24)
         time_cos = np.cos(2 * np.pi * hour / 24)
@@ -111,8 +118,8 @@ class BESS_EV_Env(gym.Env):
         ])
         
         # Forecast
-        forecast_start = self.current_step + 1
-        forecast_end = self.current_step + N_FORECAST_STEPS + 1
+        forecast_start = observation_step + 1
+        forecast_end = forecast_start + N_FORECAST_STEPS
         forecast_slice = self.episode_data.iloc[forecast_start : forecast_end]
         
         price_forecast = forecast_slice['Price'].values
@@ -147,11 +154,14 @@ class BESS_EV_Env(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         data_length = len(self.full_data)
-        start_index = self.np_random.integers(0, data_length - self.max_steps_per_episode)
+        if data_length < self.max_steps_per_episode:
+            raise ValueError('A simulation episode needs at least 96 quarter-hour observations.')
+        start_index = self.np_random.integers(0, data_length - self.max_steps_per_episode + 1)
         self.episode_data = self.full_data.iloc[start_index : start_index + self.max_steps_per_episode].copy()
         self.current_step = 0
         self.current_soc = self.np_random.uniform(BESS_SOC_MIN, BESS_SOC_MAX)
-        self.accumulated_cost = 0.0 
+        self.accumulated_cost = 0.0
+        self.last_dispatch = {}
         return self._get_observation(), self._get_info()
 
     def step(self, action):
@@ -159,17 +169,21 @@ class BESS_EV_Env(gym.Env):
         prev_soc_step = self.current_soc
 
         # 1. Action & Data
-        P_BESS = action[0] 
-        P_EV_Allocation = action[1] 
+        requested_bess, requested_ev = np.clip(action, self.action_space.low, self.action_space.high)
+        max_discharge = (self.current_soc - BESS_SOC_MIN) * BESS_E_NOM_MWH * BESS_EFFICIENCY_DIS / DT_HOURS
+        max_charge = (BESS_SOC_MAX - self.current_soc) * BESS_E_NOM_MWH / (BESS_EFFICIENCY_CH * DT_HOURS)
+        P_BESS = np.clip(requested_bess, -max_discharge, max_charge)
         current_data = self.episode_data.iloc[self.current_step]
         P_Load = current_data['Load_Demand'] / 1000.0 
         Price = current_data['Price'] 
         P_PV = current_data['PV_Gen'] / 1000.0 if 'PV_Gen' in current_data else 0.0
 
         # 2. Dynamics
-        next_soc_unclipped = self._update_bess_soc(P_BESS)
-        P_Grid_Net = P_Load + P_EV_Allocation + P_BESS - P_PV 
+        self._update_bess_soc(P_BESS)
         P_EV_Required = self._calculate_ev_required(current_data)
+        P_EV_Allocation = min(requested_ev, P_EV_Required)
+        P_Grid_Net = P_Load + P_EV_Allocation + P_BESS - P_PV
+        self.last_dispatch = {"battery_mw": float(P_BESS), "ev_allocated_mw": float(P_EV_Allocation)}
         
         # 3. Reward Components
         
@@ -188,11 +202,8 @@ class BESS_EV_Env(gym.Env):
         Cost_Penalty_GridLimit = excess_grid_power * GRID_LIMIT_PENALTY_COEFF
         
         # SoC Limit Penalty: Proportional to how much it tried to over/under charge
-        Cost_Penalty_SoC = 0.0
-        if next_soc_unclipped > BESS_SOC_MAX:
-            Cost_Penalty_SoC = (next_soc_unclipped - BESS_SOC_MAX) * SOC_VIOLATION_PENALTY_COEFF
-        elif next_soc_unclipped < BESS_SOC_MIN:
-            Cost_Penalty_SoC = (BESS_SOC_MIN - next_soc_unclipped) * SOC_VIOLATION_PENALTY_COEFF
+        inaccessible_energy = abs(requested_bess - P_BESS) * DT_HOURS
+        Cost_Penalty_SoC = inaccessible_energy / BESS_E_NOM_MWH * SOC_VIOLATION_PENALTY_COEFF
         
         # D. EV Satisfaction
         Unsatisfied_MW = max(0.0, P_EV_Required - P_EV_Allocation)
